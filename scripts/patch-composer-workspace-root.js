@@ -19,7 +19,7 @@
  */
 const fs = require("fs");
 const path = require("path");
-const { SRC_DIR, relPath } = require("./patch-util");
+const { listJavaScriptFiles, relPath, resolveFrontendPlatforms, runCli, SRC_DIR, webviewAssetsDir } = require("./patch-util");
 
 const PATCHED_MARKER = "c===`local`?(e.get(Oi)?.data?.roots??[]).filter";
 
@@ -29,29 +29,46 @@ const OLD_SNIPPET =
 const NEW_SNIPPET =
   "E=async(n,r,i,a)=>{let c=a?.hostId??v,o=a?.workspaceRoots??n.workspaceRoots??(c===`local`?(e.get(Oi)?.data?.roots??[]).filter(e=>e!=null&&e!==`~`):[]);o.length===0&&(o=[`~`]);let s=Ks(o),u=C(a),{context:f,goal:h}=await T(n,c),g=MF(f,c),E=!1,D=Dn(f.imageAttachments),O=e.get(Ok),k=er(f);try{let n=await FF({hostId:c,prompt:k,projectlessPrewarmReservation:_,workspaceRoots:o}),a=n.cwd??r,l=await AF({activeCollaborationMode:t,context:f,hostId:c,scope:e,serviceTier:y}),v=await Cg({context:f,prompt:k,workspaceRoots:n.workspaceRoots,cwd:a,hostId:c,agentMode:u.agentMode,permissionProfileId:u.permissionProfileId,serviceTier:l.serviceTier,collaborationMode:l.collaborationMode,memoryPreferences:O??void 0,workspaceKind:s?`projectless`:`project`,projectlessOutputDirectory:n.projectlessOutputDirectory,projectAssignment:n.projectAssignment})";
 
+// 26.1209 的目录解析器签名：localConversationCwd / workspaceRoots / activeWorkspaceRoot / canUseProjectlessThreads。
+// 命名函数与匿名回调都出现，函数体可能先做早退判断，因此只锚定参数列表与函数体开头。
+const CWD_RESOLVER_RE =
+  /function(?:\s+[\w$]+)?\(\{[^}]*localConversationCwd:[\w$]+[^}]*workspaceRoots:([\w$]+)[^}]*activeWorkspaceRoot:([\w$]+)[^}]*canUseProjectlessThreads:[\w$]+[^}]*\}\)\s*\{/;
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function hasNativeWorkspaceRootPropagation(source, relatedSource = source) {
-  const cwdResolver =
-    /function\s+[\w$]+\(\{[^}]*localConversationCwd:[\w$]+[^}]*workspaceRoots:[\w$]+[^}]*activeWorkspaceRoot:[\w$]+[^}]*canUseProjectlessThreads:[\w$]+[^}]*\}\)\{return/;
-  return (
-    (source.includes("active-workspace-roots") ||
-      relatedSource.includes("active-workspace-roots")) &&
-    cwdResolver.test(source)
+  if (
+    !source.includes("active-workspace-roots") &&
+    !relatedSource.includes("active-workspace-roots")
+  ) {
+    return false;
+  }
+  const match = CWD_RESOLVER_RE.exec(source);
+  if (!match) return false;
+  // 仅命中签名不够：函数体必须真的引用这两个参数，排除同签名的壳函数误判。
+  const [, workspaceRoots, activeWorkspaceRoot] = match;
+  const body = source.slice(
+    match.index + match[0].length,
+    match.index + match[0].length + 1200,
   );
+  const token = (name) => `(?:^|[^\\w$])${escapeRegExp(name)}(?![\\w$])`;
+  const usesRoots = new RegExp(`${token(workspaceRoots)}\\s*[.\\[]`).test(body);
+  const usesActiveRoot = new RegExp(token(activeWorkspaceRoot)).test(body);
+  return usesRoots && usesActiveRoot;
 }
 
 function getPlatforms(platform) {
-  if (platform) return [platform];
-  return ["mac-arm64", "mac-x64", "win"].filter((p) =>
-    fs.existsSync(path.join(SRC_DIR, p, "_asar", "webview", "assets")),
-  );
+  return resolveFrontendPlatforms(platform);
 }
 
 function findComposerBundles(platform) {
   const targets = [];
   for (const plat of getPlatforms(platform)) {
-    const assetsDir = path.join(SRC_DIR, plat, "_asar", "webview", "assets");
-    if (!fs.existsSync(assetsDir)) continue;
-    const files = fs.readdirSync(assetsDir).filter((file) => file.endsWith(".js"));
+    const assetsDir = webviewAssetsDir(SRC_DIR, plat);
+    const files = listJavaScriptFiles(assetsDir);
+    // active-workspace-roots 查询可能被拆到同一平台的其他 chunk。
     const hasActiveWorkspaceRootsQuery = files.some((file) =>
       fs
         .readFileSync(path.join(assetsDir, file), "utf-8")
@@ -59,9 +76,9 @@ function findComposerBundles(platform) {
     );
 
     for (const file of files) {
-      if (!/^(?:composer|app-(?:initial|primary))-.*\.js$/.test(file)) continue;
       const filePath = path.join(assetsDir, file);
       const source = fs.readFileSync(filePath, "utf-8");
+      if (!source.includes("workspaceRoots")) continue;
       if (
         hasNativeWorkspaceRootPropagation(
           source,
@@ -73,7 +90,6 @@ function findComposerBundles(platform) {
       }
       if (
         source.includes("projectlessPrewarmReservation") &&
-        source.includes("workspaceRoots") &&
         (source.includes(OLD_SNIPPET) || source.includes(PATCHED_MARKER))
       ) {
         targets.push({ platform: plat, path: filePath, source });
@@ -92,11 +108,13 @@ function main() {
 
   const targets = findComposerBundles(platform);
   if (targets.length === 0) {
-    console.log("  [skip] No matching composer bundle found");
+    console.log("  [x] No matching composer bundle found");
+    process.exitCode = 1;
     return;
   }
 
   let patched = 0;
+  let failed = 0;
   for (const target of targets) {
     const label = relPath(target.path);
     if (target.native) {
@@ -110,7 +128,8 @@ function main() {
 
     const count = target.source.split(OLD_SNIPPET).length - 1;
     if (count !== 1) {
-      console.log(`  [!] ${label}: expected 1 patch site, found ${count}`);
+      console.log(`  [x] ${label}: expected 1 patch site, found ${count}`);
+      failed++;
       continue;
     }
 
@@ -131,8 +150,9 @@ function main() {
   } else {
     console.log(`  [done] ${patched} composer bundle(s) patched`);
   }
+  if (failed > 0) process.exitCode = 1;
 }
 
-if (require.main === module) main();
+if (require.main === module) runCli(main);
 
 module.exports = { findComposerBundles, hasNativeWorkspaceRootPropagation };

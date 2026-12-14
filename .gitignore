@@ -20,6 +20,9 @@ scripts/.versions.json
 *.log
 npm-debug.log*
 
+# 本地补丁验证报告（本地验证脚本生成，不入库）
+patch-reports/
+
 # OS files
 .DS_Store
 Thumbs.db

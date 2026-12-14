@@ -13,7 +13,7 @@
 const fs = require("fs");
 const path = require("path");
 const { parse } = require("acorn");
-const { listJavaScriptFiles, SRC_DIR, relPath } = require("./patch-util");
+const { listJavaScriptFiles, relPath, resolveFrontendPlatforms, runCli, SRC_DIR, webviewAssetsDir } = require("./patch-util");
 
 const GATES = new Map([
   ["4114442250", "remote_connections_visibility"],
@@ -86,10 +86,7 @@ function findPatches(source) {
 }
 
 function locatePlatforms(platform) {
-  if (platform) return [platform];
-  return ["mac-arm64", "mac-x64", "win"].filter((name) =>
-    fs.existsSync(path.join(SRC_DIR, name, "_asar", "webview", "assets")),
-  );
+  return resolveFrontendPlatforms(platform);
 }
 
 function main() {
@@ -98,16 +95,11 @@ function main() {
   const platform = args.find((arg) => ["mac-arm64", "mac-x64", "win"].includes(arg));
   const platforms = locatePlatforms(platform);
 
-  if (platforms.length === 0) {
-    console.log("[skip] No generated platform assets found");
-    return;
-  }
-
   let changedFiles = 0;
   let pendingFiles = 0;
 
   for (const targetPlatform of platforms) {
-    const assetsDir = path.join(SRC_DIR, targetPlatform, "_asar", "webview", "assets");
+    const assetsDir = webviewAssetsDir(SRC_DIR, targetPlatform);
     const counts = new Map([...GATES.keys()].map((gateId) => [gateId, { patched: 0, marked: 0 }]));
 
     for (const name of listJavaScriptFiles(assetsDir)) {
@@ -165,5 +157,5 @@ function main() {
   );
 }
 
-if (require.main === module) main();
+if (require.main === module) runCli(main);
 module.exports = { findPatches };

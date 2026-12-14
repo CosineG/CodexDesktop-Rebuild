@@ -11,7 +11,7 @@
 const fs = require("fs");
 const path = require("path");
 const { parse } = require("acorn");
-const { listJavaScriptFiles, relPath, SRC_DIR } = require("./patch-util");
+const { listJavaScriptFiles, relPath, resolveFrontendPlatforms, runCli, SRC_DIR, webviewAssetsDir } = require("./patch-util");
 
 const PLATFORM_NAMES = ["mac-arm64", "mac-x64", "win"];
 
@@ -203,16 +203,10 @@ function patchSource(source) {
   return { status: "patched", source: patchedSource, patches };
 }
 
-function findTargets(platforms) {
+function findTargets(platforms, { srcDir = SRC_DIR } = {}) {
   const targets = [];
   for (const platform of platforms) {
-    const assetsDir = path.join(
-      SRC_DIR,
-      platform,
-      "_asar",
-      "webview",
-      "assets",
-    );
+    const assetsDir = webviewAssetsDir(srcDir, platform);
 
     // 递归扫描 assets，兼容上游把界面 chunk 移入 async 目录。
     for (const file of listJavaScriptFiles(assetsDir)) {
@@ -235,15 +229,15 @@ function main() {
   const args = process.argv.slice(2);
   const isCheck = args.includes("--check");
   const platform = args.find((arg) => PLATFORM_NAMES.includes(arg));
-  const platforms = platform
-    ? [platform]
-    : PLATFORM_NAMES.filter((name) =>
-        fs.existsSync(path.join(SRC_DIR, name, "_asar", "webview", "assets")),
-      );
+  const platforms = resolveFrontendPlatforms(platform);
   const targets = findTargets(platforms);
 
   if (targets.length === 0) {
-    console.log("  [skip] No chunk contains realtime voice auth gate logic");
+    // 前端资源存在却找不到闸门，说明上游结构漂移，不能当成功跳过。
+    for (const name of platforms) {
+      console.log(`  [x] [${name}] no recognized realtime voice auth gate`);
+    }
+    process.exitCode = 1;
     return;
   }
 
@@ -314,7 +308,7 @@ function main() {
   if (failed > 0) process.exitCode = 1;
 }
 
-if (require.main === module) main();
+if (require.main === module) runCli(main);
 
 module.exports = {
   collectPatches,

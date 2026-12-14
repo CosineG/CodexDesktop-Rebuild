@@ -94,6 +94,42 @@ test("新版访问计划分支只显示未隐藏模型且保留前置拒绝条�
   assert.equal(patchSource(result.source).status, "already-patched");
 });
 
+test("26.1209 的 allowlist 布尔组合只保留 hidden 判断且保留其他前置守卫", () => {
+  const source = [
+    "function canUse({additionalAvailableModels:e,apiKeyDaybreakSupported:t,authMethod:n,model:r}){",
+    "return(\"apikey\"!==n||!!t)&&(e?.has(r.model)===!0||`codex-auto-review`!==r.model&&!r.hidden)",
+    "}",
+  ].join("");
+
+  const result = patchSource(source);
+
+  assert.equal(result.status, "patched");
+  assert.doesNotMatch(result.source, /\.has\(r\.model\)/);
+  assert.match(result.source, /模型目录忽略服务端 allowlist。 \*\/`codex-auto-review`!==r\.model&&!r\.hidden/);
+  assert.equal(patchSource(result.source).status, "already-patched");
+
+  // 名单清空后仍按 hidden 放行，同时保留 auto-review 隐藏与 apikey 守卫。
+  const canUse = vm.runInNewContext(`${result.source};canUse`);
+  assert.equal(canUse({ additionalAvailableModels: new Set(), apiKeyDaybreakSupported: false, authMethod: "chatgpt", model: { model: "custom", hidden: false } }), true);
+  assert.equal(canUse({ additionalAvailableModels: new Set(), apiKeyDaybreakSupported: false, authMethod: "chatgpt", model: { model: "custom", hidden: true } }), false);
+  assert.equal(canUse({ additionalAvailableModels: new Set(), apiKeyDaybreakSupported: false, authMethod: "chatgpt", model: { model: "codex-auto-review", hidden: false } }), false);
+  assert.equal(canUse({ additionalAvailableModels: new Set(), apiKeyDaybreakSupported: false, authMethod: "apikey", model: { model: "custom", hidden: false } }), false);
+});
+
+test("反向 allowlist 判断（===!1）不会被改写成放行", () => {
+  // `===!1` 是“不在名单里”的判断；替换成 hidden 回退会把过滤方向改反。
+  const source = [
+    "function canUse({additionalAvailableModels:e,model:r}){",
+    "return e?.has(r.model)===!1||!r.hidden",
+    "}",
+  ].join("");
+
+  const result = patchSource(source);
+
+  assert.notEqual(result.status, "patched");
+  assert.equal(result.source, source);
+});
+
 test("可改写文件与仅形似的候选分别进入 targets 和 dropped", (t) => {
   const root = fixture(t, {
     "900001.deadbeef.js": PATCHABLE_SOURCE,
@@ -120,4 +156,18 @@ test("只有形似候选时 targets 为空且候选被明确拒绝", (t) => {
   assert.deepEqual(targets, []);
   assert.equal(dropped.length, 1);
   assert.equal(dropped[0].status, "unexpected-anchor-count");
+});
+
+test("26.1209 的 _webview 拆分布局同样能定位 model catalog 目标", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-model-catalog-split-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const assets = path.join(root, "win", "_webview", "webview", "assets", "async");
+  fs.mkdirSync(assets, { recursive: true });
+  fs.writeFileSync(path.join(assets, "900001.deadbeef.js"), PATCHABLE_SOURCE);
+
+  const { targets, dropped } = findTargets("win", { srcDir: root });
+
+  assert.equal(targets.length, 1);
+  assert.deepEqual(dropped, []);
+  assert.match(targets[0].path, /_webview[\\/]webview[\\/]assets[\\/]async/);
 });

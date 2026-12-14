@@ -120,6 +120,14 @@ Windows 的构建和同步发布工作流会在生成资源并应用补丁后，
 
 i18n、Fast 模式、实时语音、模型目录过滤、复制 Markdown、归档删除已恢复识别。`enable_i18n` 闸门在 26.1120 的 3 个 async chunk 中确实存在（其中一个默认 `!1`），补丁已将其启用并写入 `codex-i18n-enabled` 标记；闸门字符串消失后，重复执行会按标记报告为已启用，旧构建没有标记则报告为不存在，不再把这两种情况混为一谈。模型选择器子菜单、会话文件管理器入口、会话工作目录传递仍依赖旧结构并跳过，不能视为已适配新版界面。此次发布记录见 [2026-11-25 兼容修复记录](docs/upgrades/2026-11-25-upstream-261120.md)。
 
+### 26.1209 前端拆包与补丁失败策略
+
+上游 26.1209 把前端资源从 `app.asar` 拆成 Resources 根下独立的 `webview.asar`（416MB，包内根目录仍是 `webview/`），主进程优先加载 `Resources/webview.asar/webview`，`app.asar` 回落到 26MB。同步脚本因此把 `webview.asar` 解包到 `src/{platform}/_webview/` 并跳过原件拷贝，补丁侧统一通过 `resolveWebviewRoot` / `webviewAssetsDir` 解析前端目录，同时兼容旧版 `_asar/webview` 布局。
+
+两条打包链路对前端的处理不同：mac/win 直打包（`build-from-upstream.js`）的入口在 `app.asar` 内，`x()` 会命中 `.asar` 分支，所以用补丁后的 `_webview` 重新打包 `Resources/webview.asar` 并同步 `Info.plist` / exe 里的完整性哈希（mac 还会 dump 整个字典逐条复算）；Linux 走 forge，入口是 `app.asar/src/.vite/build/<entry>`，只能回退 `src/webview`，所以 `prepare-src.js` 把 `_webview/webview` 平铺成 `src/webview`，不再产出 `webview.asar`，`forge.config.js` 的 Linux 白名单也恢复 `/src/webview`。
+
+此前前端目录不存在时十几个补丁会静默跳过、构建仍然通过。现在显式指定平台却找不到前端资源、或自动枚举时某个已同步平台完全没有前端目录，都会输出 `[x] <platform>: frontend assets not found` 并以退出码 1 结束；各补丁「找不到目标」的分支也不再以 `[skip]` 收口。模型目录、插件认证、会话工作目录等补丁同步适配了 26.1209 的新结构，模型选择器与归档删除识别为上游原生能力。产物级复核只需 `asar list` 确认 Linux 的 `app.asar` 含 `src/webview/index.html`、mac/win 的 `webview.asar` 含 `webview/index.html`，并抽查补丁标记。实测 27/27 个脚本通过、`npm test` 254 项通过，详见 [2026-12-14 前端拆包适配记录](docs/upgrades/2026-12-14-upstream-261209.md)。
+
 ### 26.1027 构建与补丁兼容性
 
 26.1027 将主进程切分为 `early-bootstrap-<编号>-<hash>.js`。版权、开发者工具、worker 内存保护、CDP 截图和 Git 输出限制按内容逐平台定位，覆盖共享 chunk；目标缺失会中止构建。`CODEX_HOME` 初始化兼容匿名启动函数，diff 的 8MB 限额兼容内联常量，同时保留调用方更小的限额。

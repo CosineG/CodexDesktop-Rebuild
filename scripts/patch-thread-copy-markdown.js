@@ -12,7 +12,7 @@
 const fs = require("fs");
 const path = require("path");
 const { parse } = require("acorn");
-const { listJavaScriptFiles, SRC_DIR, relPath } = require("./patch-util");
+const { listJavaScriptFiles, relPath, resolveFrontendPlatforms, runCli, SRC_DIR, webviewAssetsDir } = require("./patch-util");
 
 const MARKER = "/* Codex：复制 Markdown 前加载完整会话，失败时显示原生提示。 */";
 const ERROR_ID = "threadActions.copyConversationMarkdown.copyConversationMarkdownError";
@@ -215,10 +215,10 @@ function patchSource(source) {
 }
 
 function findTargets(platform) {
-  const platforms = platform ? [platform] : ["mac-arm64", "mac-x64", "win"];
+  const platforms = resolveFrontendPlatforms(platform);
   const targets = [];
   for (const current of platforms) {
-    const assets = path.join(SRC_DIR, current, "_asar", "webview", "assets");
+    const assets = webviewAssetsDir(SRC_DIR, current);
     // 递归扫描 assets，兼容上游把界面 chunk 移入 async 目录。
     for (const file of listJavaScriptFiles(assets)) {
       const target = path.join(assets, file);
@@ -234,7 +234,11 @@ function main() {
   const check = args.includes("--check");
   const platform = args.find((arg) => ["mac-arm64", "mac-x64", "win"].includes(arg));
   const targets = findTargets(platform);
-  if (!targets.length) console.log("[skip] No conversation Markdown copy action found");
+  if (!targets.length) {
+    console.log("[x] No conversation Markdown copy action found");
+    process.exitCode = 1;
+    return;
+  }
   for (const target of targets) {
     const result = patchSource(target.source);
     if (result.status === "already-patched") {
@@ -251,5 +255,5 @@ function main() {
   }
 }
 
-if (require.main === module) main();
+if (require.main === module) runCli(main);
 module.exports = { MARKER, patchSource, findTargets };

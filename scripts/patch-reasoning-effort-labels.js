@@ -13,7 +13,7 @@ const fs = require("fs");
 const path = require("path");
 const zlib = require("node:zlib");
 const { parse } = require("acorn");
-const { SRC_DIR, relPath, listJavaScriptFiles } = require("./patch-util");
+const { SRC_DIR, relPath, listJavaScriptFiles, resolveFrontendPlatforms, runCli, webviewAssetsDir } = require("./patch-util");
 
 const PLATFORMS = ["mac-arm64", "mac-x64", "win"];
 const GZIP_SUFFIX = ".json.codex-gzip";
@@ -336,10 +336,7 @@ function patchLocaleCatalog(catalogBuffer, keysBuffer) {
 }
 
 function getPlatforms(platform, srcDir) {
-  if (platform) return [platform];
-  return PLATFORMS.filter((item) =>
-    fs.existsSync(path.join(srcDir, item, "_asar", "webview", "assets")),
-  );
+  return resolveFrontendPlatforms(platform, srcDir);
 }
 
 /** 从真实 locale 导入映射定位中文分片，避免根据翻译文字猜测语言。 */
@@ -367,13 +364,7 @@ function findTargets(platform, srcDir = SRC_DIR) {
   const invalidPlatforms = [];
 
   for (const currentPlatform of getPlatforms(platform, srcDir)) {
-    const assetsDir = path.join(
-      srcDir,
-      currentPlatform,
-      "_asar",
-      "webview",
-      "assets",
-    );
+    const assetsDir = webviewAssetsDir(srcDir, currentPlatform);
 
     // 新版优先：语言目录已外置为 gzip JSON，不再经过 JS 加载器。
     const gzip = findGzipLocaleTargets(currentPlatform, path.join(assetsDir, "locales"));
@@ -424,7 +415,8 @@ function main() {
   }
 
   if (targets.length === 0 && invalidPlatforms.length === 0) {
-    console.log("  [skip] No generated platform sources found");
+    console.log("  [x] No generated platform sources found");
+    process.exitCode = 1;
     return;
   }
 
@@ -484,7 +476,7 @@ function main() {
   if (failed > 0) process.exitCode = 1;
 }
 
-if (require.main === module) main();
+if (require.main === module) runCli(main);
 
 module.exports = {
   TRANSLATIONS,

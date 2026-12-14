@@ -20,7 +20,7 @@
 const fs = require("fs");
 const path = require("path");
 const { parse } = require("acorn");
-const { SRC_DIR, relPath } = require("./patch-util");
+const { listJavaScriptFiles, relPath, resolveFrontendPlatforms, runCli, SRC_DIR, webviewAssetsDir } = require("./patch-util");
 
 function walk(node, visitor) {
   if (!node || typeof node !== "object") return;
@@ -81,6 +81,64 @@ function findPluginAuthPatches(ast, source) {
     });
   });
   return patches;
+}
+
+// ── Rule 1b: 26.1209 起认证闸门改为“必须有 ChatGPT / API key 账号”的谓词 ──
+// function({requiresOpenaiAuth:e,account:t}){return e&&t?.type!=="chatgpt"&&t?.type!=="apiKey"}
+// 整段布尔表达式替换为 !1（带标记），等价于“永不需要额外认证”。
+// 只认 `!=="chatgpt"` 形态，避免上游改成反向谓词（===）时被整体替换成 !1。
+
+const AUTH_GATE_MARKER = "/*codex-plugin-auth-gate*/";
+
+function findAuthGateFunction(node) {
+  if (node.type !== "FunctionDeclaration" && node.type !== "FunctionExpression") {
+    return null;
+  }
+  if (node.params.length !== 1 || node.params[0].type !== "ObjectPattern") return null;
+  const names = node.params[0].properties.map(
+    (property) => property.key?.name ?? property.key?.value,
+  );
+  if (!names.includes("requiresOpenaiAuth") || !names.includes("account")) return null;
+  const body = node.body;
+  if (!body || body.type !== "BlockStatement" || body.body.length !== 1) return null;
+  const ret = body.body[0];
+  if (ret.type !== "ReturnStatement" || !ret.argument) return null;
+  return ret.argument;
+}
+
+function findOpenAiAuthGatePatches(ast, source) {
+  const patches = [];
+  walk(ast, (node) => {
+    const argument = findAuthGateFunction(node);
+    if (!argument) return;
+    const expr = source.slice(argument.start, argument.end);
+    // 必须仍是 `!=="chatgpt"` 反向判断，且尚未被本补丁收口。
+    if (!/!==\s*[`'"]chatgpt[`'"]/.test(expr)) return;
+    if (expr.includes(AUTH_GATE_MARKER)) return;
+    patches.push({
+      id: "plugin_auth_gate",
+      start: argument.start,
+      end: argument.end,
+      replacement: `!1${AUTH_GATE_MARKER}`,
+      original: expr,
+    });
+  });
+  return patches;
+}
+
+/** 认证闸门是否已收口：命中本补丁标记，或历史版本写入的裸 `!1`。 */
+function hasClosedAuthGate(ast, source) {
+  let closed = false;
+  walk(ast, (node) => {
+    if (closed) return;
+    const argument = findAuthGateFunction(node);
+    if (!argument) return;
+    const expr = source.slice(argument.start, argument.end);
+    if (expr === "!1" || expr.startsWith("!1") && expr.includes(AUTH_GATE_MARKER)) {
+      closed = true;
+    }
+  });
+  return closed;
 }
 
 // ── Rule 6: Force /goal slash command available ──
@@ -366,18 +424,21 @@ function findFeatureDefaultPatches(ast, source) {
 // ── Target location ──
 
 function locateTargets(platform) {
-  const platforms = platform
-    ? [platform]
-    : ["mac-arm64", "mac-x64", "win"].filter((p) =>
-        fs.existsSync(path.join(SRC_DIR, p, "_asar", "webview", "assets")),
-      );
+  const platforms = resolveFrontendPlatforms(platform);
 
-  const targets = [];
+  // 同一分片可能同时命中多条规则，按路径合并。
+  const targets = new Map();
+  const addTarget = (plat, fp, rules) => {
+    const entry = targets.get(fp) ?? { platform: plat, path: fp, rules: new Set() };
+    for (const rule of rules) entry.rules.add(rule);
+    targets.set(fp, entry);
+  };
 
   for (const plat of platforms) {
-    const assetsDir = path.join(SRC_DIR, plat, "_asar", "webview", "assets");
-    if (!fs.existsSync(assetsDir)) continue;
+    const assetsDir = webviewAssetsDir(SRC_DIR, plat);
+    if (!assetsDir) continue;
 
+    // 根目录分片：旧版按文件名定位的功能入口。
     for (const f of fs.readdirSync(assetsDir)) {
       if (!f.endsWith(".js")) continue;
       const fp = path.join(assetsDir, f);
@@ -387,7 +448,7 @@ function locateTargets(platform) {
 
       // Rule 1: plugin auth — small file with chatgpt + !==
       if (src.includes("chatgpt") && src.includes("!==") && src.length < 5000) {
-        targets.push({ platform: plat, path: fp, rules: ["auth"] });
+        addTarget(plat, fp, ["auth"]);
         dominated = true;
       }
 
@@ -396,13 +457,13 @@ function locateTargets(platform) {
         f.startsWith("use-in-app-browser-use-availability-") ||
         f.startsWith("use-browser-agent-availability-")
       ) {
-        targets.push({ platform: plat, path: fp, rules: ["avail", "gate"] });
+        addTarget(plat, fp, ["avail", "gate"]);
         dominated = true;
       }
 
       // Rule 6: composer — goal gate bypass
       if (f.startsWith("composer-") && src.includes("goalSlashCommand")) {
-        targets.push({ platform: plat, path: fp, rules: ["goal"] });
+        addTarget(plat, fp, ["goal"]);
       }
 
       // Rule 1 fallback: other files with authMethod chatgpt patterns
@@ -412,7 +473,16 @@ function locateTargets(platform) {
         src.includes("chatgpt") &&
         (src.includes("authMethod") || src.includes("!=="))
       ) {
-        targets.push({ platform: plat, path: fp, rules: ["auth"] });
+        addTarget(plat, fp, ["auth"]);
+      }
+    }
+
+    // 26.1209 起界面 chunk 全部移入 async，按内容识别新版认证闸门。
+    for (const file of listJavaScriptFiles(assetsDir)) {
+      const fp = path.join(assetsDir, file);
+      const src = fs.readFileSync(fp, "utf-8");
+      if (/requiresOpenaiAuth:[\w$]+,account:[\w$]+/.test(src)) {
+        addTarget(plat, fp, ["auth"]);
       }
     }
 
@@ -425,20 +495,26 @@ function locateTargets(platform) {
         const fp = path.join(buildDir, f);
         const src = fs.readFileSync(fp, "utf-8");
         if (src.includes("externalBrowserUseAllowed") && src.includes("computerUse")) {
-          targets.push({ platform: plat, path: fp, rules: ["features"] });
+          addTarget(plat, fp, ["features"]);
         }
       }
     }
   }
 
-  return targets;
+  return [...targets.values()].map((entry) => ({
+    ...entry,
+    rules: [...entry.rules],
+  }));
 }
 
 // ── Main ──
 
 function collectPatches(ast, source, rules) {
   const collectors = {
-    auth: findPluginAuthPatches,
+    auth: (ast, source) => [
+      ...findPluginAuthPatches(ast, source),
+      ...findOpenAiAuthGatePatches(ast, source),
+    ],
     avail: findBrowserAvailPatches,
     gate: findStatsigGatePatches,
     features: findFeatureDefaultPatches,
@@ -462,10 +538,12 @@ function main() {
   const isCheck = args.includes("--check");
   const platform = args.find((a) => ["mac-arm64", "mac-x64", "win"].includes(a));
 
+  const platforms = resolveFrontendPlatforms(platform);
   const targets = locateTargets(platform);
 
   if (targets.length === 0) {
-    console.log("[ok] No plugin auth or browser-use targets found");
+    console.log("[x] No plugin auth or browser-use targets found");
+    process.exitCode = 1;
     return;
   }
 
@@ -476,6 +554,11 @@ function main() {
     return true;
   });
 
+  // 认证闸门必须按平台至少命中一次（打补丁或已收口），否则明确失败。
+  const gatePlatforms = new Set();
+  let authCandidates = 0;
+  let failed = 0;
+
   for (const bundle of unique) {
     console.log(`\n-- [${bundle.platform}] ${relPath(bundle.path)}`);
     const source = fs.readFileSync(bundle.path, "utf-8");
@@ -485,10 +568,30 @@ function main() {
     const ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
     console.log(`   parse: ${Date.now() - t0}ms`);
 
+    const isAuthCandidate = bundle.rules.includes("auth");
     const patches = collectPatches(ast, source, bundle.rules);
+    if (patches.some((patch) => patch.id === "plugin_auth_gate")) {
+      gatePlatforms.add(bundle.platform);
+    }
+    let closed = false;
+    if (isAuthCandidate) {
+      authCandidates++;
+      if (hasClosedAuthGate(ast, source)) {
+        gatePlatforms.add(bundle.platform);
+        closed = true;
+        console.log("   [ok] plugin auth gate already closed");
+      }
+    }
 
     if (patches.length === 0) {
-      console.log("   [ok] Already patched or no match");
+      // 与「已打补丁」区分：这里只是候选分片，没有可打的闸门。
+      if (!closed) {
+        console.log(
+          isAuthCandidate
+            ? "   [i] no plugin auth gate in this chunk"
+            : "   [i] no matching gate in this chunk",
+        );
+      }
       continue;
     }
 
@@ -509,8 +612,23 @@ function main() {
     fs.writeFileSync(bundle.path, code, "utf-8");
     console.log(`   [ok] ${patches.length} gates patched`);
   }
+
+  if (authCandidates > 0) {
+    console.log(`   [i] ${authCandidates} auth candidate chunk(s) scanned`);
+  }
+  for (const name of platforms) {
+    if (gatePlatforms.has(name)) continue;
+    console.log(`  [x] ${name}: no plugin auth gate found`);
+    failed++;
+  }
+  if (failed > 0) process.exitCode = 1;
 }
 
-if (require.main === module) main();
+if (require.main === module) runCli(main);
 
-module.exports = { collectPatches };
+module.exports = {
+  AUTH_GATE_MARKER,
+  collectPatches,
+  findOpenAiAuthGatePatches,
+  hasClosedAuthGate,
+};

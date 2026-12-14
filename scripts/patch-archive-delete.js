@@ -16,7 +16,7 @@
 const fs = require("fs");
 const path = require("path");
 const acorn = require("acorn");
-const { listJavaScriptFiles, locateBundles, relPath, SRC_DIR } = require("./patch-util");
+const { listJavaScriptFiles, locateBundles, relPath, resolveFrontendPlatforms, runCli, SRC_DIR, webviewAssetsDir } = require("./patch-util");
 
 function hasNativeArchiveDelete(code) {
   const legacyMarkers = [
@@ -42,8 +42,15 @@ function hasNativeArchiveDelete(code) {
     "thread/delete",
     "settings.dataControls.archivedChats.deleteWithTitle",
   ];
-  return [legacyMarkers, currentMarkers, current1120Markers].some((markers) =>
-    markers.every((marker) => code.includes(marker)),
+  // 26.1209：数据控件改用 deleteArchivedConversations 与 deleteAllConfirm 文案。
+  const current1209Markers = [
+    "deleteArchivedConversations",
+    "thread/delete",
+    "settings.dataControls.archivedChats.deleteConfirm.title",
+    "settings.dataControls.archivedChats.deleteAllConfirm.title",
+  ];
+  return [legacyMarkers, currentMarkers, current1120Markers, current1209Markers].some(
+    (markers) => markers.every((marker) => code.includes(marker)),
   );
 }
 
@@ -56,7 +63,7 @@ function hasNativeArchiveDelete(code) {
 function findNativeBundles(platforms, { srcDir = SRC_DIR } = {}) {
   const bundles = [];
   for (const platform of platforms) {
-    const assetsDir = path.join(srcDir, platform, "_asar", "webview", "assets");
+    const assetsDir = webviewAssetsDir(srcDir, platform);
     for (const file of listJavaScriptFiles(assetsDir)) {
       const filePath = path.join(assetsDir, file);
       const code = fs.readFileSync(filePath, "utf-8");
@@ -354,11 +361,7 @@ function main() {
     ["mac-arm64", "mac-x64", "win"].includes(a),
   );
 
-  const platforms = platform
-    ? [platform]
-    : ["mac-arm64", "mac-x64", "win"].filter((name) =>
-        fs.existsSync(path.join(SRC_DIR, name, "_asar", "webview", "assets")),
-      );
+  const platforms = resolveFrontendPlatforms(platform);
 
   // 原生检测按内容递归扫描；注入层仍按旧文件名定位，避免命中错误 chunk。
   const nativeBundles = findNativeBundles(platforms);
@@ -412,6 +415,6 @@ function main() {
   if (incomplete > 0) process.exitCode = 1;
 }
 
-if (require.main === module) main();
+if (require.main === module) runCli(main);
 
 module.exports = { hasNativeArchiveDelete, findNativeBundles, patchAppMain, patchDataControls };

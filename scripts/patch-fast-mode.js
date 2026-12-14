@@ -14,7 +14,7 @@
 const fs = require("fs");
 const path = require("path");
 const { parse } = require("acorn");
-const { listJavaScriptFiles, relPath, SRC_DIR } = require("./patch-util");
+const { listJavaScriptFiles, relPath, resolveFrontendPlatforms, runCli, SRC_DIR, webviewAssetsDir } = require("./patch-util");
 
 function walk(node, visitor, parent = null) {
   if (!node || typeof node !== "object") return;
@@ -206,15 +206,11 @@ function main() {
     ["mac-arm64", "mac-x64", "win"].includes(a),
   );
 
-  const platforms = platform
-    ? [platform]
-    : ["mac-arm64", "mac-x64", "win"].filter((p) =>
-        fs.existsSync(path.join(SRC_DIR, p, "_asar", "webview", "assets")),
-      );
+  const platforms = resolveFrontendPlatforms(platform);
 
   const targets = [];
   for (const plat of platforms) {
-    const assetsDir = path.join(SRC_DIR, plat, "_asar", "webview", "assets");
+    const assetsDir = webviewAssetsDir(SRC_DIR, plat);
     // 递归扫描 assets，兼容上游把界面 chunk 移入 async 目录。
     for (const file of listJavaScriptFiles(assetsDir)) {
       const fp = path.join(assetsDir, file);
@@ -226,7 +222,11 @@ function main() {
   }
 
   if (targets.length === 0) {
-    console.log("  [skip] No chunk contains fast_mode gate logic");
+    // 前端资源存在却找不到闸门，说明上游结构漂移，不能当成功跳过。
+    for (const currentPlatform of platforms) {
+      console.log(`  [x] [${currentPlatform}] no recognized fast_mode auth gate`);
+    }
+    process.exitCode = 1;
     return;
   }
 
@@ -281,7 +281,7 @@ function main() {
   }
 
   if (totalPatched > 0) {
-    console.log(`  [ok] ${totalPatched} auth gate(s) removed`);
+    console.log(`  [ok] ${totalPatched} auth gate(s) expanded`);
   } else if (isCheck && totalFound > 0) {
     console.log(`  [check] ${totalFound} auth gate(s) would be patched`);
   } else {
@@ -297,6 +297,6 @@ function main() {
   if (failed > 0) process.exitCode = 1;
 }
 
-if (require.main === module) main();
+if (require.main === module) runCli(main);
 
 module.exports = { collectPatches, patchSource };

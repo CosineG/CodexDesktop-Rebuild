@@ -5,6 +5,7 @@ const os = require("os");
 const path = require("path");
 
 const {
+  assembleOutput,
   selectWindowsPackage,
   validateWindowsPackage,
 } = require("./sync-upstream");
@@ -88,4 +89,92 @@ test("包名版本和清单版本不一致时直接失败", (t) => {
     }),
     /version mismatch: expected 26\.715\.10079\.0, got 26\.715\.10080\.0/
   );
+});
+
+/** 把目录打包成 asar，返回 asar 路径。 */
+async function packFixture(t, root, name, files) {
+  const { createPackage } = require("@electron/asar");
+  const contentDir = path.join(root, `${name}-content`);
+  for (const [relative, content] of Object.entries(files)) {
+    const file = path.join(contentDir, relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content);
+  }
+  const asarPath = path.join(root, `${name}.asar`);
+  await createPackage(contentDir, asarPath);
+  t.after(() => fs.rmSync(contentDir, { recursive: true, force: true }));
+  return asarPath;
+}
+
+/** 构造 Resources 目录，可选是否带 26.1209 的 webview.asar。 */
+async function createResources(t, { webviewAsar }) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-sync-assemble-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const resources = path.join(root, "Resources");
+  fs.mkdirSync(resources, { recursive: true });
+
+  const appAsar = await packFixture(t, root, "app", {
+    "package.json": JSON.stringify({ main: ".vite/build/main.js" }),
+    ".vite/build/main.js": "// main",
+  });
+  fs.copyFileSync(appAsar, path.join(resources, "app.asar"));
+  fs.writeFileSync(path.join(resources, "codex"), "binary");
+
+  if (webviewAsar) {
+    const webview = await packFixture(t, root, "webview", {
+      "webview/index.html": "<html></html>",
+      "webview/assets/async/1.abc.js": "// chunk",
+    });
+    fs.copyFileSync(webview, path.join(resources, "webview.asar"));
+  }
+
+  return { root, resources };
+}
+
+/** assembleOutput 的日志对断言无意义，静默以保持测试输出干净。 */
+function silenceLog(t) {
+  const original = console.log;
+  console.log = () => {};
+  t.after(() => {
+    console.log = original;
+  });
+}
+
+test("26.1209 拆分包：解包 webview.asar 到 _webview 且不再拷贝原件", async (t) => {
+  const { root, resources } = await createResources(t, { webviewAsar: true });
+  const dest = path.join(root, "out");
+  silenceLog(t);
+
+  assembleOutput(resources, dest, "test");
+
+  assert.ok(fs.existsSync(path.join(dest, "_webview", "webview", "index.html")));
+  assert.ok(fs.existsSync(path.join(dest, "_webview", "webview", "assets", "async", "1.abc.js")));
+  assert.ok(fs.existsSync(path.join(dest, "_asar", "package.json")));
+  // webview.asar 由 prepare-src 重新打包，不得把 416MB 原件再拷一份。
+  assert.equal(fs.existsSync(path.join(dest, "webview.asar")), false);
+  assert.ok(fs.existsSync(path.join(dest, "codex")));
+});
+
+test("旧上游包没有 webview.asar 时不生成 _webview", async (t) => {
+  const { root, resources } = await createResources(t, { webviewAsar: false });
+  const dest = path.join(root, "out");
+  silenceLog(t);
+
+  assembleOutput(resources, dest, "test");
+
+  assert.equal(fs.existsSync(path.join(dest, "_webview")), false);
+  // 旧布局前端仍在 app.asar 内。
+  assert.ok(fs.existsSync(path.join(dest, "_asar")));
+});
+
+test("重复 assembleOutput 会清掉上次解包的 _webview", async (t) => {
+  const first = await createResources(t, { webviewAsar: true });
+  const dest = path.join(first.root, "out");
+  silenceLog(t);
+  assembleOutput(first.resources, dest, "test");
+  assert.ok(fs.existsSync(path.join(dest, "_webview")));
+
+  const second = await createResources(t, { webviewAsar: false });
+  assembleOutput(second.resources, dest, "test");
+  assert.equal(fs.existsSync(path.join(dest, "_webview")), false);
 });

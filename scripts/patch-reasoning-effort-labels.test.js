@@ -118,10 +118,15 @@ function writeGzipJson(file, value) {
 }
 
 /** 构建新版 locales 目录：共享 keys + zh-CN 译文 + 第二语言译文。 */
-function createGzipFixture(t, { group = ZH_GROUP } = {}) {
+function createGzipFixture(t, { group = ZH_GROUP, layout = "asar" } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-locales-gzip-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const locales = path.join(root, "win/_asar/webview/assets/locales");
+  const locales = path.join(
+    root,
+    layout === "split"
+      ? "win/_webview/webview/assets/locales"
+      : "win/_asar/webview/assets/locales",
+  );
   fs.mkdirSync(locales, { recursive: true });
 
   const keys = [
@@ -194,6 +199,15 @@ test("新版 gzip 语言目录只定位简体中文并补齐翻译", (t) => {
   assert.equal(idempotent.status, "already-patched");
   // 第二语言文件完全未被触及。
   assert.ok(fs.readFileSync(fixture.twPath).equals(twBefore));
+});
+
+test("26.1209 的 _webview 拆分布局同样能定位 gzip 语言目录", (t) => {
+  const fixture = createGzipFixture(t, { layout: "split" });
+  const found = findTargets("win", fixture.root);
+
+  assert.deepEqual(found.invalidPlatforms, []);
+  assert.equal(found.targets.length, 1);
+  assert.match(found.targets[0].path, /_webview[\\/]webview[\\/]assets[\\/]locales/);
 });
 
 test("keys 组哈希不匹配时回退到含目标消息的 keys 目录", (t) => {

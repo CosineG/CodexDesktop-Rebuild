@@ -10,6 +10,7 @@ const {
   SIDEBAR_MARKER,
   hasSidebarMenuSignatures,
   hasNativeDirectAction,
+  hasNativeFileManagerAction,
   patchSidebarSource,
   patchSource,
   selectTargets,
@@ -346,6 +347,26 @@ test("原生目录入口移到 app-primary 后仍能识别", () => {
   assert.equal(targets.length, 1);
   assert.equal(targets[0].path, "app-primary.js");
   assert.equal(patchSource(targets[0].source).status, "native");
+});
+
+test("原生 Open-in 子菜单要求对话菜单自身锚点同分片", () => {
+  const headerMenu =
+    'await (0,h0)({scope,historyAccess,surface:"header",openWorkspaceItem:fn})' +
+    "function item(e){return onOpenInTarget(e.target)}";
+  assert.equal(hasNativeFileManagerAction(headerMenu), true);
+
+  // 图片/文件右键菜单的 open-in-file-manager 不是对话菜单入口。
+  assert.equal(
+    hasNativeFileManagerAction(
+      'ee.push({id:"open-in-file-manager",onSelect:()=>{openWorkspaceFile({path,target:"fileManager"})}})',
+    ),
+    false,
+  );
+  // 缺少 onOpenInTarget 打开链路：不能认定子菜单可用。
+  assert.equal(
+    hasNativeFileManagerAction('h0({surface:"header",openWorkspaceItem:fn})'),
+    false,
+  );
 });
 
 test("未知菜单结构仍返回待检查目标并明确失败", () => {

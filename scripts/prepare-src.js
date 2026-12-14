@@ -23,9 +23,77 @@ const {
   getCometixCodexPackageSpec,
 } = require("./codex-binary-policy");
 const { resolveUpstreamCodex, installLinuxCodexResources } = require("./codex-resources");
+const { assertAsarHasPath, removeDevWebviewLink } = require("./asar-util");
 
 const SRC = path.join(__dirname, "..", "src");
 const PROJECT_ROOT = path.join(__dirname, "..");
+
+/**
+ * 计算前端构建布局（纯函数，便于回归测试）。
+ *
+ * 上游 26.1209 的渲染目录解析 `x()`：入口在 `app.asar` 内时按 `.asar` 分支优先用
+ * `Resources/webview.asar`，否则回退 `<app 根>/webview`。两条打包链路因此不同：
+ * - mac/win 直打包（build-from-upstream.js）：保留 `app.asar/.vite/build/entry`，
+ *   所以必须把 `_webview` 重新打包成 `Resources/webview.asar`；
+ * - Linux（forge）：`_asar` 被平铺成 `src/`，产物入口是 `app.asar/src/.vite/build/entry`，
+ *   `x()` 只能回退到 `app.asar/src/webview`，因此必须把 `_webview/webview` 平铺成 `src/webview`，
+ *   且不再需要独立的 `webview.asar`。
+ *
+ * @param {object} input
+ * @param {string} input.platform 平台目录名
+ * @param {string} input.sourceDir 平台资源目录（Linux 复用 mac-*）
+ * @param {string} input.srcDir 仓库 src 目录（Linux 平铺目标）
+ * @param {boolean} input.isLinux 是否 Linux 打包链路
+ * @param {(target: string) => boolean} [input.exists] 存在性判断（测试可注入）
+ * @returns {{
+ *   frontendRoot: string|null,
+ *   error: string|null,
+ *   webviewAsar: {contentDir: string, asarPath: string}|null,
+ *   flatten: {from: string, to: string}|null,
+ *   staleWebviewAsar: string|null,
+ * }}
+ */
+function planFrontendLayout({ platform, sourceDir, srcDir, isLinux, exists = fs.existsSync }) {
+  const splitRoot = path.join(sourceDir, "_webview", "webview");
+  const legacyRoot = path.join(sourceDir, "_asar", "webview");
+  const plan = {
+    frontendRoot: null,
+    error: null,
+    webviewAsar: null,
+    flatten: null,
+    staleWebviewAsar: null,
+  };
+
+  if (exists(path.join(splitRoot, "assets"))) plan.frontendRoot = splitRoot;
+  else if (exists(path.join(legacyRoot, "assets"))) plan.frontendRoot = legacyRoot;
+
+  if (!plan.frontendRoot) {
+    // 前端资源缺失时不能继续打包，否则产物会静默丢掉全部前端补丁。
+    plan.error = `${platform}: frontend assets not found`;
+    return plan;
+  }
+
+  const isSplit = plan.frontendRoot === splitRoot;
+  if (isLinux) {
+    // Linux 只能走 src/webview 回退；旧布局本身就在 _asar 里，平铺时已带上。
+    if (isSplit) plan.flatten = { from: splitRoot, to: path.join(srcDir, "webview") };
+    return plan;
+  }
+
+  if (isSplit) {
+    plan.webviewAsar = {
+      contentDir: path.join(sourceDir, "_webview"),
+      asarPath: path.join(sourceDir, "webview.asar"),
+    };
+  } else {
+    // 旧布局没有独立 asar；历史残留会让 x() 优先加载陈旧前端，必须删除。
+    plan.staleWebviewAsar = path.join(sourceDir, "webview.asar");
+  }
+  return plan;
+}
+
+// start-dev 会在 `_asar/webview` 建指向 `_webview/webview` 的链接（实现在 asar-util.js），
+// 打包前由 removeDevWebviewLink 删除，避免把该链接打进 app.asar。
 
 const TARGET_TRIPLE_MAP = {
   "mac-arm64": "aarch64-apple-darwin",
@@ -173,10 +241,11 @@ function main() {
   const args = process.argv.slice(2);
   const platIdx = args.indexOf("--platform");
   const platform = platIdx !== -1 ? args[platIdx + 1] : null;
+  const isCheck = args.includes("--check");
 
   const VALID = ["mac-arm64", "mac-x64", "win", "linux-x64", "linux-arm64"];
   if (!platform || !VALID.includes(platform)) {
-    console.error(`[x] Usage: prepare-src.js --platform <${VALID.join("|")}>`);
+    console.error(`[x] Usage: prepare-src.js --platform <${VALID.join("|")}> [--check]`);
     process.exit(1);
   }
 
@@ -197,13 +266,49 @@ function main() {
   }
   const upstreamMain = resolveUpstreamMain(asarContentDir);
   const packagedMain = `src/${upstreamMain}`;
+  const frontendPlan = planFrontendLayout({ platform, sourceDir, srcDir: SRC, isLinux });
+  if (frontendPlan.error) {
+    console.error(`[x] ${frontendPlan.error}`);
+    process.exit(1);
+  }
 
   console.log(`-- prepare-src: ${platform}`);
   console.log(`   source: ${path.relative(PROJECT_ROOT, sourceDir)}/`);
   console.log(`   main: ${packagedMain}`);
+  console.log(`   frontend: ${path.relative(PROJECT_ROOT, frontendPlan.frontendRoot)}/`);
+  if (frontendPlan.flatten) {
+    console.log(
+      `   [frontend] ${path.relative(PROJECT_ROOT, frontendPlan.flatten.from)}/ -> ` +
+        `${path.relative(PROJECT_ROOT, frontendPlan.flatten.to)}/（Linux forge 回退目录）`,
+    );
+  }
+  if (frontendPlan.webviewAsar) {
+    console.log("   [frontend] _webview/ -> webview.asar（Resources 独立前端）");
+  }
+
+  if (isCheck) {
+    // 干跑：只打印布局计划，不打包也不清理（417MB 的 webview.asar 不必真写）。
+    console.log(
+      frontendPlan.webviewAsar
+        ? `   [check] ${platform}: _webview -> webview.asar（Resources 独立前端）`
+        : `   [check] ${platform}: ${frontendPlan.flatten
+            ? "_webview/webview -> src/webview（Linux 平铺，无 webview.asar）"
+            : "旧布局：前端留在 app.asar，无 webview.asar"}`,
+    );
+    return;
+  }
+
+  if (frontendPlan.staleWebviewAsar && fs.existsSync(frontendPlan.staleWebviewAsar)) {
+    fs.rmSync(frontendPlan.staleWebviewAsar, { force: true });
+    console.log("   [clean] removed stale webview.asar（上游前端仍在 app.asar 内）");
+  }
 
   // 1. Repack _asar/ -> app.asar
   const repackedAsar = path.join(sourceDir, "app.asar");
+  // dev 启动脚本会在 _asar/webview 建链接，不能被打进 app.asar。
+  if (removeDevWebviewLink(path.join(asarContentDir, "webview"))) {
+    console.log("   [clean] removed dev webview link from _asar/");
+  }
   console.log("   [repack] _asar/ -> app.asar");
   const asarPackArgs = isLinux
     ? []
@@ -216,6 +321,23 @@ function main() {
   packAsar(asarContentDir, repackedAsar, asarPackArgs);
   const asarSize = (fs.statSync(repackedAsar).size / 1048576).toFixed(1);
   console.log(`   [ok] app.asar: ${asarSize} MB`);
+
+  // 1.1 mac/win：把补丁后的 _webview 重新打包成 Resources/webview.asar（上游 x() 的 .asar 分支）。
+  //     Linux 不打这个包，改由步骤 3 把 _webview/webview 平铺成 src/webview。
+  if (frontendPlan.webviewAsar) {
+    const { contentDir, asarPath } = frontendPlan.webviewAsar;
+    const indexHtml = path.join(contentDir, "webview", "index.html");
+    if (!fs.existsSync(indexHtml)) {
+      console.error(`[x] _webview/webview/index.html not found: ${indexHtml}`);
+      process.exit(1);
+    }
+    console.log("   [repack] _webview/ -> webview.asar");
+    packAsar(contentDir, asarPath);
+    assertAsarHasPath(asarPath, "webview/index.html");
+    assertAsarHasPath(asarPath, "webview/assets");
+    const webviewSize = (fs.statSync(asarPath).size / 1048576).toFixed(1);
+    console.log(`   [ok] webview.asar: ${webviewSize} MB`);
+  }
 
   // 2. 桌面平台保留同包 CLI；只有 Linux 需要替换为可执行的原生二进制。
   const isWin = platform === "win";
@@ -234,6 +356,8 @@ function main() {
   // 3. For Linux: copy _asar/ content to flat src/ (forge packs ASAR from src/)
   //    Skip node_modules/ — upstream has macOS .node binaries.
   //    Native modules are rebuilt by electron-rebuild and synced separately.
+  //    前端：Linux 产物入口在 app.asar/src/.vite/build，x() 只能回退 src/webview，
+  //    因此把 _webview/webview 平铺进来，不再产出 webview.asar。
   if (isLinux) {
     // Clear flat src/ dirs
     for (const d of [".vite", "webview", "skills", "native-menu-locales", "node_modules"]) {
@@ -247,6 +371,15 @@ function main() {
     const skipDirs = new Set(["node_modules"]);
     const count = copyRecursive(asarContentDir, SRC, null, skipDirs);
     console.log(`   [linux] _asar/ -> src/ (${count} files, skipped node_modules/)`);
+
+    if (frontendPlan.flatten) {
+      const flattened = copyRecursive(frontendPlan.flatten.from, frontendPlan.flatten.to);
+      console.log(`   [linux] _webview/webview -> src/webview (${flattened} files)`);
+      if (!fs.existsSync(path.join(frontendPlan.flatten.to, "index.html"))) {
+        console.error("[x] src/webview/index.html missing after Linux assembly");
+        process.exit(1);
+      }
+    }
 
     const copiedMain = path.join(SRC, upstreamMain);
     if (!fs.existsSync(copiedMain)) {
@@ -298,4 +431,8 @@ function main() {
   console.log(`   [ok] src/ ready for ${platform} build`);
 }
 
-main();
+if (require.main === module) main();
+
+module.exports = {
+  planFrontendLayout,
+};

@@ -1,6 +1,7 @@
 const { FuseV1Options, FuseVersion } = require("@electron/fuses");
 const path = require("path");
 const fs = require("fs");
+const { resourceSkipSet } = require("./scripts/resource-skip");
 
 const githubRepository = process.env.GITHUB_REPOSITORY || "";
 const githubRefName = process.env.GITHUB_REF_NAME || "master";
@@ -47,6 +48,8 @@ module.exports = {
         : (filePath) => {
             if (filePath === "") return false;
             if (filePath === "/package.json") return false;
+            // Linux 入口在 app.asar/src/.vite/build，渲染目录只能回退到 src/webview；
+            // 26.1209 的前端由 prepare-src 从 _webview/webview 平铺到这里。
             const allowed = ["/src/.vite/build", "/src/webview", "/src/skills", "/src/native-menu-locales", "/src/node_modules"];
             for (const p of allowed) {
               if (p.startsWith(filePath) || filePath.startsWith(p)) return false;
@@ -129,20 +132,9 @@ module.exports = {
         return;
       }
 
-      // Skip _asar (already repacked into app.asar or packed by forge for Linux).
-      // For Linux: also skip macOS-only binaries and app.asar (forge packs its own).
-      const skip = new Set(["_asar"]);
-      const MACOS_ONLY_FILES = new Set([
-        "node", "node_repl",
-        "electron.icns", "Assets.car",
-        "codexTemplate.png", "codexTemplate@2x.png",
-        "app.asar", "codex-notification.wav",
-      ]);
-      const MACOS_ONLY_DIRS = new Set(["native", "app.asar.unpacked"]);
-      if (isLinux) {
-        for (const f of MACOS_ONLY_FILES) skip.add(f);
-        for (const d of MACOS_ONLY_DIRS) skip.add(d);
-      }
+      // _asar 已重打包为 app.asar（Linux 由 forge 打包）；_webview 已重打包为 webview.asar。
+      // 规则集中在 resourceSkipSet：Linux 额外跳过 macOS 专属资源、app.asar 与独立 webview.asar。
+      const skip = resourceSkipSet({ platform, arch });
       let copied = 0;
       let skippedForeignArch = 0;
 

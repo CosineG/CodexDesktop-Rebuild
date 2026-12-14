@@ -15,7 +15,7 @@
 const fs = require("fs");
 const path = require("path");
 const acorn = require("acorn");
-const { SRC_DIR, relPath } = require("./patch-util");
+const { listJavaScriptFiles, relPath, resolveFrontendPlatforms, runCli, SRC_DIR, webviewAssetsDir } = require("./patch-util");
 
 const PLATFORMS = ["mac-arm64", "mac-x64", "win"];
 const MARKER = "/* Codex：模型选择器改用稳定的点击展开。 */";
@@ -36,34 +36,26 @@ const LEGACY_CONDITION_RE =
   /if\(([\w$]+)\(\)\|\|([\w$]+)\?\.props\?\.\[`data-model-picker-model-row`\]===!0\)/g;
 
 function hasNativeModelList(source) {
+  // 26.1209 起 onSelectModelOption 被拆到其他 chunk，改用选择器自身的视图切换锚点。
   return !source.includes("data-model-picker-model-row") &&
     ["data-model-picker-view-toggle", "data-model-picker-view",
-      "composer.modelPicker.modelList.open.ariaLabel", "onSelectModelOption"].every(
+      "composer.modelPicker.modelList.open.ariaLabel"].every(
       (marker) => source.includes(marker),
     );
 }
 
 function getPlatforms(platform) {
-  if (platform) return [platform];
-  return PLATFORMS.filter((item) =>
-    fs.existsSync(path.join(SRC_DIR, item, "_asar", "webview", "assets")),
-  );
+  return resolveFrontendPlatforms(platform);
 }
 
 function findTargets(platform) {
   const targets = [];
   for (const currentPlatform of getPlatforms(platform)) {
-    const assetsDir = path.join(
-      SRC_DIR,
-      currentPlatform,
-      "_asar",
-      "webview",
-      "assets",
-    );
-    if (!fs.existsSync(assetsDir)) continue;
+    const assetsDir = webviewAssetsDir(SRC_DIR, currentPlatform);
+    if (!assetsDir) continue;
 
-    for (const file of fs.readdirSync(assetsDir)) {
-      if (!file.endsWith(".js")) continue;
+    // 递归扫描 assets，兼容上游把界面 chunk 移入 async 目录。
+    for (const file of listJavaScriptFiles(assetsDir)) {
       const filePath = path.join(assetsDir, file);
       const source = fs.readFileSync(filePath, "utf-8");
       if (TARGET_SIGNATURES.every((signature) => source.includes(signature)) ||
@@ -140,7 +132,8 @@ function main() {
   const targets = findTargets(platform);
 
   if (targets.length === 0) {
-    console.log("  [skip] No model picker submenu bundle found");
+    console.log("  [x] No model picker submenu bundle found");
+    process.exitCode = 1;
     return;
   }
 
@@ -206,6 +199,6 @@ function main() {
   if (failed > 0) process.exitCode = 1;
 }
 
-if (require.main === module) main();
+if (require.main === module) runCli(main);
 
 module.exports = { findTargets, patchSource };

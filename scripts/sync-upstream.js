@@ -5,6 +5,7 @@
  * Output structure per platform:
  *   src/{platform}/
  *     _asar/              Extracted app.asar content (patch target)
+ *     _webview/webview/   26.1209 起解包的前端资源（来自 Resources/webview.asar）
  *     app.asar.unpacked/  Native modules (kept as-is from upstream)
  *     codex|codex.exe     CLI binary (macOS/Windows keep upstream; Linux replaces it later)
  *     rg|rg.exe           ripgrep binary (kept from upstream)
@@ -497,6 +498,19 @@ function assembleOutput(resourcesDir, destDir, label) {
   console.log("   [asar extract] -> _asar/");
   extractAsarForPatching(asarPath, asarDest);
 
+  // 1.1 26.1209 起前端拆到独立的 webview.asar（包内根目录为 webview/），
+  //     解包到 _webview/，由 prepare-src / build-from-upstream 重新打包成 webview.asar。
+  const webviewAsar = path.join(resourcesDir, "webview.asar");
+  if (fs.existsSync(webviewAsar)) {
+    console.log("   [asar extract] -> _webview/");
+    const webviewDest = path.join(destDir, "_webview");
+    extractAsarForPatching(webviewAsar, webviewDest);
+    // 空包或结构漂移必须立刻失败，否则后续补丁会对着空目录静默跳过。
+    if (!fs.existsSync(path.join(webviewDest, "webview", "assets"))) {
+      throw new Error(`${label}: webview.asar has no webview/assets`);
+    }
+  }
+
   // 2. Copy app.asar.unpacked/ as-is (native modules)
   const unpackedSrc = path.join(resourcesDir, "app.asar.unpacked");
   if (fs.existsSync(unpackedSrc)) {
@@ -508,6 +522,8 @@ function assembleOutput(resourcesDir, destDir, label) {
   let extraCount = 0;
   for (const e of fs.readdirSync(resourcesDir, { withFileTypes: true })) {
     if (e.name === "app.asar" || e.name === "app.asar.unpacked") continue;
+    // webview.asar 由 prepare-src 从 _webview/ 重新打包，不拷贝上游原件。
+    if (e.name === "webview.asar") continue;
     if (e.name.endsWith(".lproj")) continue;
     const s = path.join(resourcesDir, e.name);
     const d = path.join(destDir, e.name);
@@ -541,6 +557,7 @@ async function main() {
   fs.mkdirSync(TEMP_DIR, { recursive: true });
 
   const results = {};
+  let failures = 0;
 
   // Detect versions
   if (!SKIP_MAC) {
@@ -548,13 +565,13 @@ async function main() {
       const arm64Info = await getAppcastVersion(APPCAST_ARM64);
       console.log(`\n   mac-arm64: ${arm64Info.version} (build ${arm64Info.build})`);
       results["mac-arm64"] = arm64Info;
-    } catch (e) { console.error(`   [x] mac-arm64 check: ${e.message}`); }
+    } catch (e) { console.error(`   [x] mac-arm64 check: ${e.message}`); failures++; }
 
     try {
       const x64Info = await getAppcastVersion(APPCAST_X64);
       console.log(`   mac-x64:   ${x64Info.version} (build ${x64Info.build})`);
       results["mac-x64"] = x64Info;
-    } catch (e) { console.error(`   [x] mac-x64 check: ${e.message}`); }
+    } catch (e) { console.error(`   [x] mac-x64 check: ${e.message}`); failures++; }
   }
 
   if (!SKIP_WIN) {
@@ -565,6 +582,7 @@ async function main() {
 
   if (CHECK_ONLY) {
     console.log("\n== Check only, skipping download ==");
+    if (failures > 0) process.exitCode = 1;
     return;
   }
 
@@ -572,15 +590,17 @@ async function main() {
   if (!SKIP_MAC && results["mac-arm64"]) {
     try {
       results["mac-arm64"] = await syncMac("arm64", APPCAST_ARM64, path.join(SRC_DIR, "mac-arm64"));
-    } catch (e) { console.error(`   [x] mac-arm64: ${e.message}`); }
+    } catch (e) { console.error(`   [x] mac-arm64: ${e.message}`); failures++; }
   }
   if (!SKIP_MAC && results["mac-x64"]) {
     try {
       results["mac-x64"] = await syncMac("x64", APPCAST_X64, path.join(SRC_DIR, "mac-x64"));
-    } catch (e) { console.error(`   [x] mac-x64: ${e.message}`); }
+    } catch (e) { console.error(`   [x] mac-x64: ${e.message}`); failures++; }
   }
   if (!SKIP_WIN && results.win) {
-    results.win = await syncWin(path.join(SRC_DIR, "win"), results.win);
+    try {
+      results.win = await syncWin(path.join(SRC_DIR, "win"), results.win);
+    } catch (e) { console.error(`   [x] win: ${e.message}`); failures++; }
   }
 
   const saved = loadVersions();
@@ -593,9 +613,14 @@ async function main() {
   for (const [key, info] of Object.entries(results)) {
     console.log(`   ${key}: ${info.version}`);
   }
+  if (failures > 0) {
+    console.error(`\n== ${failures} platform task(s) failed ==`);
+    process.exitCode = 1;
+  }
 }
 
 module.exports = {
+  assembleOutput,
   readWindowsPackageIdentity,
   selectWindowsPackage,
   validateWindowsPackage,

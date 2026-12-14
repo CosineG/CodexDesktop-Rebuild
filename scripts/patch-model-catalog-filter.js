@@ -5,7 +5,7 @@
 const fs = require("fs");
 const path = require("path");
 const { parse } = require("acorn");
-const { listJavaScriptFiles, SRC_DIR, relPath } = require("./patch-util");
+const { listJavaScriptFiles, resolveFrontendPlatforms, runCli, SRC_DIR, relPath, webviewAssetsDir } = require("./patch-util");
 
 const MARKER = "/* Codex：模型目录忽略服务端 allowlist。 */";
 
@@ -72,6 +72,53 @@ function matchAllowlistConditional(node, source) {
   };
 }
 
+/**
+ * 26.1209 起 allowlist 条件改为 `allowlist.has(model)===!0||<hidden 判断>`：
+ * 左侧是服务端名单判断，右侧仍是 hidden 回退。整体替换为右侧，保留其余
+ * （如 apikey / 访问计划）前置守卫。
+ */
+function matchAllowlistGate(node, source) {
+  if (node.type !== "LogicalExpression" || node.operator !== "||") return null;
+  if (!isAllowlistCallResult(node.left)) return null;
+
+  const fallbackSource = source.slice(node.right.start, node.right.end);
+  // 右侧必须以 hidden 判断收口，避免误伤普通布尔组合。
+  if (!/!\s*[\w$]+\.hidden$/.test(fallbackSource)) return null;
+
+  return {
+    start: node.start,
+    end: node.end,
+    original: source.slice(node.start, node.end),
+    replacement: `${MARKER}${fallbackSource}`,
+  };
+}
+
+/** 判断 `<obj>.has(<model>.model)` 这样的服务端名单命中调用。 */
+function isAllowlistCall(node) {
+  // 可选链 `obj?.has(...)` 会被包进 ChainExpression。
+  const call = node?.type === "ChainExpression" ? node.expression : node;
+  if (call?.type !== "CallExpression") return false;
+  if (memberPropertyName(call.callee) !== "has") return false;
+  if (call.arguments.length !== 1) return false;
+  return memberPropertyName(call.arguments[0]) === "model";
+}
+
+/** 判断 `<obj>.has(<model>.model)===!0`（只认“命中”方向，避免把过滤方向改反）。 */
+function isAllowlistCallResult(node) {
+  if (node?.type !== "BinaryExpression" || node.operator !== "===") return false;
+  const [call, other] = isAllowlistCall(node.left)
+    ? [node.left, node.right]
+    : isAllowlistCall(node.right)
+      ? [node.right, node.left]
+      : [null, null];
+  if (!call) return false;
+  // 压缩产物里的 true 是 `!0`，未压缩源码可能是字面量 true。
+  if (other?.type === "UnaryExpression" && other.operator === "!") {
+    return other.argument?.type === "Literal" && other.argument.value === 0;
+  }
+  return other?.type === "Literal" && other.value === true;
+}
+
 function patchSource(source) {
   let ast;
   try {
@@ -82,7 +129,7 @@ function patchSource(source) {
 
   const patches = [];
   walk(ast, (node) => {
-    const patch = matchAllowlistConditional(node, source);
+    const patch = matchAllowlistConditional(node, source) ?? matchAllowlistGate(node, source);
     if (patch) patches.push(patch);
   });
 
@@ -113,10 +160,7 @@ function patchSource(source) {
 }
 
 function getPlatforms(platform, srcDir) {
-  if (platform) return [platform];
-  return ["mac-arm64", "mac-x64", "win"].filter((item) =>
-    fs.existsSync(path.join(srcDir, item, "_asar", "webview", "assets")),
-  );
+  return resolveFrontendPlatforms(platform, srcDir);
 }
 
 /**
@@ -130,13 +174,7 @@ function findTargets(platform, { srcDir = SRC_DIR } = {}) {
   const targets = [];
   const dropped = [];
   for (const currentPlatform of getPlatforms(platform, srcDir)) {
-    const assetsDir = path.join(
-      srcDir,
-      currentPlatform,
-      "_asar",
-      "webview",
-      "assets",
-    );
+    const assetsDir = webviewAssetsDir(srcDir, currentPlatform);
 
     // 递归扫描 assets，兼容上游把界面 chunk 移入 async 目录。
     for (const file of listJavaScriptFiles(assetsDir)) {
@@ -145,8 +183,7 @@ function findTargets(platform, { srcDir = SRC_DIR } = {}) {
       // 预筛：已打标记，或存在模型成员的 allowlist 判断；仅调用公共过滤器的 chunk 不是目标。
       const candidate = source.includes(MARKER) ||
         (source.includes("availableModels") &&
-          source.includes("useHiddenModels") &&
-          source.includes(".hidden") &&
+          /!\s*[\w$]+\.hidden/.test(source) &&
           /\.has\([\w$]+\.model\)/.test(source));
       if (!candidate) continue;
       // 只有能真正改写（或已改写）的 chunk 才算目标，避免仅提及字段的调用方报错。
@@ -189,7 +226,8 @@ function main() {
       process.exitCode = 1;
       return;
     }
-    console.log("  [skip] No model catalog filter bundle found");
+    console.log("  [x] No model catalog filter bundle found");
+    process.exitCode = 1;
     return;
   }
 
@@ -220,6 +258,6 @@ function main() {
   );
 }
 
-if (require.main === module) main();
+if (require.main === module) runCli(main);
 
 module.exports = { MARKER, findTargets, patchSource };

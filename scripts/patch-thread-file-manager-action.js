@@ -19,8 +19,9 @@
  *   node scripts/patch-thread-file-manager-action.js --check
  */
 const fs = require("fs");
+const path = require("path");
 const acorn = require("acorn");
-const { locateBundles, relPath } = require("./patch-util");
+const { listJavaScriptFiles, relPath, resolveFrontendPlatforms, runCli, SRC_DIR, webviewAssetsDir } = require("./patch-util");
 
 const PLATFORMS = ["mac-arm64", "mac-x64", "win"];
 const LEGACY_MARKER = "/* Codex：对话菜单直接显示系统文件管理器入口。 */";
@@ -161,6 +162,21 @@ function memberName(node) {
 function hasNativeDirectAction(source) {
   return /id:\s*[`'"](?:open-thread-folder|reveal-thread-folder)[`'"]/.test(
     source,
+  );
+}
+
+/**
+ * 26.1209 上游对话菜单自带 “Open in” 子菜单：同一分片既是 header 菜单组装
+ * （`surface:"header"`），又提供 `openWorkspaceItem` 回调与 `onOpenInTarget` 打开链路。
+ * 注意不要用 `id:"open-in-file-manager"` —— 那是图片/文件右键菜单，不是对话菜单。
+ * @param {string} source 单个分片源码
+ * @returns {boolean} 该分片是否自带对话菜单的 Open-in 子菜单
+ */
+function hasNativeFileManagerAction(source) {
+  return (
+    source.includes("openWorkspaceItem") &&
+    source.includes("onOpenInTarget") &&
+    source.includes('surface:"header"')
   );
 }
 
@@ -645,37 +661,58 @@ function selectTargets(bundles) {
   });
 }
 
+/**
+ * 定位补丁目标，同时记录平台是否已具备原生文件管理器入口。
+ * 单次遍历完成（每平台 9.5k 分片，避免重复读盘）。
+ * @param {string} [platform] 限定平台
+ * @returns {{ targets: Array<object>, nativePlatforms: Set<string> }}
+ */
 function findTargets(platform) {
-  const appInitialTargets = locateBundles({
-    dir: "assets",
-    pattern: /^app-initial-.*\.js$/,
-    ...(platform ? { platform } : {}),
-  })
-    .map((target) => ({
-      ...target,
-      source: fs.readFileSync(target.path, "utf-8"),
-    }));
-  const appPrimaryTargets = locateBundles({
-    dir: "assets",
-    pattern: /^app-primary-.*\.js$/,
-    ...(platform ? { platform } : {}),
-  })
-    .map((target) => ({
-      ...target,
-      source: fs.readFileSync(target.path, "utf-8"),
-    }));
+  const bundles = [];
+  const nativePlatforms = new Set();
+  for (const currentPlatform of resolveFrontendPlatforms(platform)) {
+    const assetsDir = webviewAssetsDir(SRC_DIR, currentPlatform);
+    // 26.1209 起对话菜单的 chunk 全部在 async 下，按内容挑选候选再交给 selectTargets。
+    for (const file of listJavaScriptFiles(assetsDir)) {
+      const filePath = path.join(assetsDir, file);
+      const source = fs.readFileSync(filePath, "utf-8");
+      if (hasNativeFileManagerAction(source)) nativePlatforms.add(currentPlatform);
+      const relevant =
+        source.includes(MARKER) ||
+        source.includes(LEGACY_MARKER) ||
+        source.includes(SIDEBAR_MARKER) ||
+        source.includes("localConversation.openTarget") ||
+        PATCHABLE_SIGNATURES.every((signature) => source.includes(signature)) ||
+        hasSidebarMenuSignatures(source) ||
+        hasNativeDirectAction(source);
+      if (relevant) bundles.push({ platform: currentPlatform, path: filePath, source });
+    }
+  }
 
-  return selectTargets([...appInitialTargets, ...appPrimaryTargets]);
+  return { targets: selectTargets(bundles), nativePlatforms };
 }
 
 function main() {
   const args = process.argv.slice(2);
   const isCheck = args.includes("--check");
   const platform = args.find((item) => PLATFORMS.includes(item));
-  const targets = findTargets(platform);
+  const { targets, nativePlatforms } = findTargets(platform);
 
   if (targets.length === 0) {
-    console.log("  [skip] No matching thread action bundle found");
+    // 26.1209 的菜单组装改为单一 openWorkspaceItem 回调，旧的顶层注入锚点消失。
+    // 上游已原生提供文件管理器打开能力时按 native 收口，否则仍然失败。
+    let failed = 0;
+    for (const currentPlatform of resolveFrontendPlatforms(platform)) {
+      if (nativePlatforms.has(currentPlatform)) {
+        console.log(
+          `  [ok] ${currentPlatform}: chunk provides the Open-in submenu`,
+        );
+        continue;
+      }
+      console.log(`  [x] ${currentPlatform}: no thread file manager action found`);
+      failed++;
+    }
+    if (failed > 0) process.exitCode = 1;
     return;
   }
 
@@ -715,6 +752,18 @@ function main() {
       continue;
     }
 
+    // 上游已原生提供文件管理器入口时，缺少旧锚点按 native 收口。
+    if (
+      result.status === "unexpected-menu-builder-count" &&
+      result.count === 0 &&
+      nativePlatforms.has(target.platform)
+    ) {
+      console.log(
+        `  [ok] ${label}: chunk provides the Open-in submenu`,
+      );
+      continue;
+    }
+
     const detail =
       result.count == null
         ? result.error?.message ?? result.status
@@ -729,7 +778,7 @@ function main() {
   if (failed > 0) process.exitCode = 1;
 }
 
-if (require.main === module) main();
+if (require.main === module) runCli(main);
 
 module.exports = {
   DIRECT_ACTION_ID,
@@ -739,6 +788,7 @@ module.exports = {
   findTargets,
   hasSidebarMenuSignatures,
   hasNativeDirectAction,
+  hasNativeFileManagerAction,
   patchSidebarSource,
   patchSource,
   selectTargets,
